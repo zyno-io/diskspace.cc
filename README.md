@@ -34,7 +34,7 @@ Want to see it first? [Try the demo](https://diskspace.cc/demo) with a made-up s
 - **Pause and resume.** Pause stops the scanner from opening new folders (reads in progress finish) and keeps the results so far on screen. Resume continues; Stop ends the scan. A paused scan stays paused across browser reloads, and the elapsed time leaves out the pause.
 - **Update notice.** The viewer, the desktop app and the CLI tell you when a newer stable release exists. The relay answers `GET /v1/latest` with `{"version":"0.1.2"}`. A viewer served by the agent itself (`--no-relay`) has no relay to ask and shows no banner.
 - **Gentle on production.** The scanner runs at low CPU and disk priority by default (`--priority normal` to go full speed), and the agent exits after 30 minutes without a browser (`--idle`).
-- **Fast.** A parallel, work-stealing scanner using the cheapest metadata calls each OS offers. On an M1 Mac it walks 1.1M entries in ~12 s, against ~105 s for `du -sk` on the same tree.
+- **Fast.** A parallel, work-stealing scanner using the cheapest metadata calls each OS offers. On a 10-vCPU Linux VM it walks a 4.3M-entry ext4 root in ~21 s from a cold cache, at its default low priority, against ~142 s for GNU `du -skx /` and ~148 s for `ncdu -x` (median of 3 runs each). On an M1 Mac it walks 1.1M entries in ~12 s, against ~105 s for `du -sk` on the same tree.
 - **Accurate.** Allocated (on-disk) and apparent sizes, hardlinks counted once, mount points and firmlinks not double-counted, junctions/symlinks never followed, unreadable folders reported instead of silently skipped.
 
 ## Remote servers

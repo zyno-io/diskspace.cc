@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/zyno-io/diskspace.cc/internal/prio"
 	"github.com/zyno-io/diskspace.cc/internal/proto"
 )
 
@@ -771,7 +772,7 @@ func benchScan(b *testing.B, root string, cross bool) {
 	b.Helper()
 	var st Stats
 	for i := 0; i < b.N; i++ {
-		s, err := New(Options{Root: root, CrossMounts: cross})
+		s, err := New(Options{Root: root, CrossMounts: cross, Priority: benchPriority()})
 		if err != nil {
 			b.Fatal(err)
 		}
@@ -783,6 +784,15 @@ func benchScan(b *testing.B, root string, cross bool) {
 	b.ReportMetric(float64(st.Dirs), "dirs")
 	b.ReportMetric(float64(st.Files), "files")
 	b.ReportMetric(float64(st.Denied), "denied")
+}
+
+// benchPriority: DISKSPACE_BENCH_PRIORITY=low measures the CLI's default
+// (low CPU and disk priority); unset or "normal" leaves priorities alone.
+func benchPriority() prio.Level {
+	if l, ok := prio.Parse(os.Getenv("DISKSPACE_BENCH_PRIORITY")); ok {
+		return l
+	}
+	return prio.Normal
 }
 
 // BenchmarkScan scans an explicit directory only (never an implicit real
