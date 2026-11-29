@@ -147,6 +147,21 @@ func (v *testViewer) expectDeleted() *proto.Deleted {
 	return d
 }
 
+// expectDeletedItems collects DELETED messages (a job's tombstones may be
+// split across several, sent as items finish) until n items have arrived.
+func (v *testViewer) expectDeletedItems(n int) *proto.Deleted {
+	v.t.Helper()
+	all := v.expectDeleted()
+	for len(all.Items) < n {
+		d := v.expectDeleted()
+		if d.ScanID != all.ScanID || d.Job != all.Job {
+			v.t.Fatalf("DELETED for scan %d job %d, want scan %d job %d", d.ScanID, d.Job, all.ScanID, all.Job)
+		}
+		all.Items = append(all.Items, d.Items...)
+	}
+	return all
+}
+
 // delSetup starts an agent with cfg, connects a del-capable viewer and scans tree.
 func delSetup(t *testing.T, cfg Config, tree string) (*testEnv, *testViewer, *scanResult, map[string]uint64) {
 	t.Helper()
@@ -206,7 +221,7 @@ func TestDeleteApproved(t *testing.T) {
 	if done.Results[0].Files != 2 || done.Results[1].FreedAlloc == 0 && done.Results[0].FreedAlloc == 0 {
 		t.Fatalf("results %+v", done.Results)
 	}
-	del := v.expectDeleted()
+	del := v.expectDeletedItems(2)
 	if del.ScanID != r.Started.ScanID || del.Job != st.Job || len(del.Items) != 2 ||
 		del.Items[0].Dir == nil || *del.Items[0].Dir != ids["junk"] ||
 		del.Items[1].Parent == nil || *del.Items[1].Parent != 0 || *del.Items[1].Name != "old.log" || del.Items[1].Dir != nil {
@@ -560,25 +575,31 @@ func TestDeleteSurvivesDisconnectAndReplays(t *testing.T) {
 		t.Fatalf("deleting %+v after the job", info.Deleting)
 	}
 	var order []byte
+	tombs := 0
 	for {
 		typ, body := nv.must(15 * time.Second)
-		if typ == proto.MsgNodes {
-			if len(order) == 0 || order[len(order)-1] != proto.MsgNodes {
+		if typ == proto.MsgNodes || typ == proto.MsgDeleted {
+			// runs of NODES, and of DELETED (sent as items finish), count once
+			if len(order) == 0 || order[len(order)-1] != typ {
 				order = append(order, typ)
+			}
+			if typ == proto.MsgDeleted {
+				var d proto.Deleted
+				_ = json.Unmarshal(body[1:], &d)
+				if d.Job != st.Job {
+					t.Fatalf("replayed DELETED %+v", d)
+				}
+				tombs += len(d.Items)
 			}
 			continue
 		}
 		order = append(order, typ)
-		if typ == proto.MsgDeleted {
-			var d proto.Deleted
-			_ = json.Unmarshal(body[1:], &d)
-			if d.Job != st.Job || len(d.Items) != 2 {
-				t.Fatalf("replayed DELETED %+v", d)
-			}
-		}
 		if typ == proto.MsgReplayDone {
 			break
 		}
+	}
+	if tombs != 2 {
+		t.Fatalf("replayed %d tombstones, want 2", tombs)
 	}
 	want := []byte{proto.MsgScanStarted, proto.MsgNodes, proto.MsgScanDone, proto.MsgDeleted, proto.MsgReplayDone}
 	if string(order) != string(want) {
@@ -701,5 +722,41 @@ func TestSafeText(t *testing.T) {
 	got := SafeText(long, 100)
 	if len(got) > 100 || !strings.HasSuffix(got, "/end.txt") || !strings.Contains(got, "…") || !strings.HasPrefix(got, "éé") {
 		t.Fatalf("truncated %q (%d bytes)", got, len(got))
+	}
+}
+
+// Tombstones stream: finished items' DELETED reach the viewer while a later
+// item is still being removed, also those that finished in quick succession.
+func TestDeleteTombstonesStream(t *testing.T) {
+	tree := delTree(t)
+	fc := newFakeConfirm()
+	entered, release := make(chan string, 4), make(chan struct{})
+	hookBeforeRemove = func(p string) {
+		entered <- p
+		if filepath.Base(p) == "x.txt" {
+			<-release
+		}
+	}
+	t.Cleanup(func() { hookBeforeRemove = nil })
+	_, v, r, ids := delSetup(t, Config{Confirm: fc.Confirm}, tree)
+	items := []proto.DeleteItem{dirItem(ids["junk"]), fileItem(0, "old.log"), fileItem(ids["other"], "x.txt")}
+	v.send(proto.MsgDeleteReq, proto.DeleteReq{ReqID: 1, ScanID: r.Started.ScanID, Mode: "permanent", Items: items})
+	st := v.expectStatus(proto.DelAwaiting)
+	fc.next(t)
+	fc.ans <- true
+	for range items {
+		<-entered // x.txt, the last, is held until the others' tombstones arrived
+	}
+	d := v.expectDeletedItems(2)
+	close(release)
+	if d.Job != st.Job || len(d.Items) != 2 || d.Items[0].Dir == nil || *d.Items[0].Dir != ids["junk"] ||
+		d.Items[1].Name == nil || *d.Items[1].Name != "old.log" {
+		b, _ := json.Marshal(d)
+		t.Fatalf("DELETED while running %s", b)
+	}
+	v.expectStatus(proto.DelDone)
+	if d := v.expectDeleted(); len(d.Items) != 1 || d.Items[0].Name == nil || *d.Items[0].Name != "x.txt" {
+		b, _ := json.Marshal(d)
+		t.Fatalf("last DELETED %s", b)
 	}
 }

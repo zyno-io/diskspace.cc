@@ -347,13 +347,24 @@ func (r *remover) removeTree(p *pinned, t *Target) bool {
 // removeDir removes everything in the verified directory handle h (identity
 // id) on the same volume, then the directory. Directory links (junctions,
 // symlinks) are removed as links and never entered; mounted volumes are
-// skipped. It reports whether the directory itself was removed.
+// skipped. Subdirectories may be removed in parallel; each pass waits for
+// them. It reports whether the directory itself was removed.
 func (r *remover) removeDir(h windows.Handle, attrs uint32, path string, id Identity, depth int) bool {
 	var (
 		failed map[string]struct{} // left in place; never retried
 		sc     = readScratch{buf: make([]uint64, 8<<10/8)}
 		en     dirEnum
+		subs   = subdirs{r: r}
+		// subdirectories being removed on other goroutines in this pass,
+		// should the enumeration list one again
+		inflight map[string]struct{}
 	)
+	keep := func(n string) {
+		if failed == nil {
+			failed = map[string]struct{}{}
+		}
+		failed[n] = struct{}{}
+	}
 	for {
 		// Only our own removals count as progress: an entry still listed but
 		// not openable (delete pending under the legacy disposition) must not
@@ -367,17 +378,32 @@ func (r *remover) removeDir(h windows.Handle, attrs uint32, path string, id Iden
 				if _, bad := failed[e.Name]; bad {
 					return true
 				}
-				switch r.removeEntry(h, e, joinPath(path, e.Name), id.Dev, depth) {
+				if _, busy := inflight[e.Name]; busy {
+					return true
+				}
+				switch r.removeEntry(h, e, joinPath(path, e.Name), id.Dev, depth, &subs) {
 				case entryRemoved:
 					progress = true
 				case entryKept:
-					if failed == nil {
-						failed = map[string]struct{}{}
+					keep(e.Name)
+				case entryPending:
+					if inflight == nil {
+						inflight = map[string]struct{}{}
 					}
-					failed[e.Name] = struct{}{}
+					inflight[e.Name] = struct{}{}
 				}
 				return true
 			})
+			if err != nil || end {
+				clear(inflight)
+				for _, d := range subs.wait() {
+					if d.removed {
+						progress = true
+					} else {
+						keep(d.name)
+					}
+				}
+			}
 			if err != nil {
 				r.fail(path, errCode(err), err)
 				return false
@@ -404,7 +430,9 @@ func (r *remover) removeDir(h windows.Handle, attrs uint32, path string, id Iden
 }
 
 // removeEntry removes one enumerated entry of directory dh (on volume dev).
-func (r *remover) removeEntry(dh windows.Handle, e *rawEntry, path string, dev uint64, depth int) entryOutcome {
+// A verified subdirectory may be handed to subs with its handle (entryPending:
+// its outcome comes from subs.wait).
+func (r *remover) removeEntry(dh windows.Handle, e *rawEntry, path string, dev uint64, depth int, subs *subdirs) entryOutcome {
 	if e.Kind == kindDir && e.ChildFlags&proto.ChildReparse == 0 {
 		if r.devOf(path, e.ID.Dev) != dev {
 			r.skip(path)
@@ -423,14 +451,21 @@ func (r *remover) removeEntry(dh windows.Handle, e *rawEntry, path string, dev u
 			r.fail(path, errCode(err), err)
 			return entryKept
 		}
-		defer windows.CloseHandle(ch)
 		id, ok := handleIdentity(ch)
 		attrs, tag, aerr := attrTag(ch)
 		if !ok || id != e.ID || aerr != nil || isLink(attrs, tag) {
+			windows.CloseHandle(ch)
 			r.fail(path, CodeChanged, nil)
 			return entryKept
 		}
-		if r.removeDir(ch, attrs, path, id, depth+1) {
+		async, removed := subs.run(e.Name, func() bool {
+			defer windows.CloseHandle(ch)
+			return r.removeDir(ch, attrs, path, id, depth+1)
+		})
+		switch {
+		case async:
+			return entryPending
+		case removed:
 			return entryRemoved
 		}
 		return entryKept

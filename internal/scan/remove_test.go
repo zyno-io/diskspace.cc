@@ -5,6 +5,7 @@ package scan
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -595,4 +596,98 @@ func TestTrashCollision(t *testing.T) {
 		t.Fatalf("dir: res=%+v err=%v", res, err)
 	}
 	f.checkOutside(t)
+}
+
+// A wide, nested tree removed with subdirectories in parallel (and with
+// everything inline) reports exact totals, live counters included.
+func TestRemoveDirParallelTotals(t *testing.T) {
+	for _, par := range []int{1, 4} {
+		t.Run(fmt.Sprint("parallel=", par), func(t *testing.T) {
+			defer func(p int) { removeParallel = p }(removeParallel)
+			removeParallel = par
+			f := newFixture(t)
+			tdir := filepath.Join(f.root, "t")
+			files, dirs := 0, 1
+			for i := 0; i < 12; i++ {
+				for j := 0; j < 4; j++ {
+					d := filepath.Join(tdir, fmt.Sprint("a", i), fmt.Sprint("b", j))
+					mkdirs(t, d)
+					for k := 0; k < 5; k++ {
+						writeFile(t, filepath.Join(d, fmt.Sprint("f", k)), 100)
+						files++
+					}
+					dirs++
+				}
+				writeFile(t, filepath.Join(tdir, fmt.Sprint("a", i), "top"), 100)
+				files++
+				dirs++
+			}
+			s, ids, b := f.scan(t)
+			tg := resolveDir(t, s, b, ids, tdir)
+			live := &Counters{}
+			res, err := Remove(context.Background(), tg, RemoveOptions{Mode: ModePermanent, Live: live})
+			if err != nil || !res.OK || exists(tdir) {
+				t.Fatalf("res=%+v err=%v", res, err)
+			}
+			f.checkOutside(t)
+			if res.Files != uint64(files) || res.Dirs != uint64(dirs) || res.FreedApparent < uint64(files)*100 {
+				t.Errorf("files=%d dirs=%d apparent=%d, want %d files, %d dirs", res.Files, res.Dirs, res.FreedApparent, files, dirs)
+			}
+			if live.Files.Load() != res.Files || live.Dirs.Load() != res.Dirs || live.FreedAlloc.Load() != res.FreedAlloc {
+				t.Errorf("live files=%d dirs=%d alloc=%d, result %+v", live.Files.Load(), live.Dirs.Load(), live.FreedAlloc.Load(), res)
+			}
+		})
+	}
+}
+
+// Subdirectories that are skipped while their siblings are removed in
+// parallel are each recorded once, and keep their ancestors in place.
+func TestRemoveDirParallelSkips(t *testing.T) {
+	defer func(p int) { removeParallel = p }(removeParallel)
+	removeParallel = 4
+	f := newFixture(t)
+	tdir := filepath.Join(f.root, "t")
+	var mnts []string
+	for i := 0; i < 10; i++ {
+		d := filepath.Join(tdir, fmt.Sprint("a", i))
+		mkdirs(t, filepath.Join(d, "x"))
+		writeFile(t, filepath.Join(d, "x", "f"), 10)
+		if i%3 == 0 {
+			m := filepath.Join(d, "mnt")
+			mkdirs(t, m)
+			writeFile(t, filepath.Join(m, "keep"), 10)
+			mnts = append(mnts, m)
+		}
+	}
+	s, ids, b := f.scan(t)
+	tg := resolveDir(t, s, b, ids, tdir)
+	isMnt := map[string]bool{}
+	for _, m := range mnts {
+		isMnt[m] = true
+	}
+	opts := RemoveOptions{Mode: ModePermanent, hooks: &removeHooks{devOf: func(p string, dev uint64) uint64 {
+		if isMnt[p] {
+			return dev + 1
+		}
+		return dev
+	}}}
+	res, err := Remove(context.Background(), tg, opts)
+	wantCode(t, err, CodeMountPoint)
+	if !res.Partial || res.SkippedCount != len(mnts) || len(res.Skipped) != len(mnts) || res.ErrorCount != 0 {
+		t.Fatalf("res=%+v", res)
+	}
+	for i := 0; i < 10; i++ {
+		d := filepath.Join(tdir, fmt.Sprint("a", i))
+		if exists(filepath.Join(d, "x")) {
+			t.Errorf("%s/x was left", d)
+		}
+		if i%3 == 0 != exists(d) {
+			t.Errorf("%s: exists=%v", d, exists(d))
+		}
+	}
+	for _, m := range mnts {
+		if !exists(filepath.Join(m, "keep")) {
+			t.Errorf("%s was entered", m)
+		}
+	}
 }
