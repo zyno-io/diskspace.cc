@@ -725,8 +725,8 @@ func TestSafeText(t *testing.T) {
 	}
 }
 
-// Tombstones stream: a finished item's DELETED reaches the viewer while a
-// later item is still being removed.
+// Tombstones stream: finished items' DELETED reach the viewer while a later
+// item is still being removed, also those that finished in quick succession.
 func TestDeleteTombstonesStream(t *testing.T) {
 	tree := delTree(t)
 	fc := newFakeConfirm()
@@ -739,21 +739,24 @@ func TestDeleteTombstonesStream(t *testing.T) {
 	}
 	t.Cleanup(func() { hookBeforeRemove = nil })
 	_, v, r, ids := delSetup(t, Config{Confirm: fc.Confirm}, tree)
-	v.send(proto.MsgDeleteReq, proto.DeleteReq{ReqID: 1, ScanID: r.Started.ScanID, Mode: "permanent", Items: []proto.DeleteItem{dirItem(ids["junk"]), fileItem(ids["other"], "x.txt")}})
+	items := []proto.DeleteItem{dirItem(ids["junk"]), fileItem(0, "old.log"), fileItem(ids["other"], "x.txt")}
+	v.send(proto.MsgDeleteReq, proto.DeleteReq{ReqID: 1, ScanID: r.Started.ScanID, Mode: "permanent", Items: items})
 	st := v.expectStatus(proto.DelAwaiting)
 	fc.next(t)
 	fc.ans <- true
-	<-entered // junk
-	<-entered // x.txt: held until junk's tombstone has arrived
-	d := v.expectDeleted()
+	for range items {
+		<-entered // x.txt, the last, is held until the others' tombstones arrived
+	}
+	d := v.expectDeletedItems(2)
 	close(release)
-	if d.Job != st.Job || len(d.Items) != 1 || d.Items[0].Dir == nil || *d.Items[0].Dir != ids["junk"] {
+	if d.Job != st.Job || len(d.Items) != 2 || d.Items[0].Dir == nil || *d.Items[0].Dir != ids["junk"] ||
+		d.Items[1].Name == nil || *d.Items[1].Name != "old.log" {
 		b, _ := json.Marshal(d)
-		t.Fatalf("first DELETED %s", b)
+		t.Fatalf("DELETED while running %s", b)
 	}
 	v.expectStatus(proto.DelDone)
 	if d := v.expectDeleted(); len(d.Items) != 1 || d.Items[0].Name == nil || *d.Items[0].Name != "x.txt" {
 		b, _ := json.Marshal(d)
-		t.Fatalf("second DELETED %s", b)
+		t.Fatalf("last DELETED %s", b)
 	}
 }

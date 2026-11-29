@@ -719,6 +719,24 @@ func (a *Agent) execute(j *delJob, req ConfirmRequest) {
 	a.emit(Event{Kind: EvDeleteStarted, Message: startedText(req)})
 	a.sendDelStatus(j)
 
+	// Tombstones go out while the job runs, with each status tick, so the
+	// viewer drops finished items instead of waiting for the whole job. Only
+	// one goroutine appends at a time (the ticker, then the final flush after
+	// it stopped), which keeps the annex in order.
+	var (
+		dmu     sync.Mutex // guards deleted
+		deleted []proto.DeletedItem
+	)
+	flush := func() {
+		dmu.Lock()
+		d := deleted
+		deleted = nil
+		dmu.Unlock()
+		if len(d) > 0 {
+			a.appendDeleted(j, d)
+		}
+	}
+
 	tickDone := make(chan struct{})
 	stopTick := make(chan struct{})
 	go func() {
@@ -728,6 +746,7 @@ func (a *Agent) execute(j *delJob, req ConfirmRequest) {
 		for {
 			select {
 			case <-t.C:
+				flush()
 				a.sendDelStatus(j)
 			case <-stopTick:
 				return
@@ -738,17 +757,6 @@ func (a *Agent) execute(j *delJob, req ConfirmRequest) {
 	results := make([]proto.DeleteResult, len(j.items))
 	for i := range results {
 		results[i] = proto.DeleteResult{I: i}
-	}
-	// Tombstones go out while the job runs (at most one DELETED per status
-	// tick), so the viewer drops finished items instead of waiting for the
-	// whole job.
-	var deleted []proto.DeletedItem
-	var flushed time.Time
-	flush := func(force bool) {
-		if len(deleted) > 0 && (force || time.Since(flushed) >= deleteStatusRate) {
-			a.appendDeleted(j, deleted)
-			deleted, flushed = nil, time.Now()
-		}
 	}
 	var freed uint64
 	var okCount, ran, trashUnavail int
@@ -831,9 +839,10 @@ func (a *Agent) execute(j *delJob, req ConfirmRequest) {
 		}
 		freed += r.FreedAlloc
 		if d != nil {
+			dmu.Lock()
 			deleted = append(deleted, *d)
+			dmu.Unlock()
 		}
-		flush(false)
 		a.emit(Event{Kind: EvDeleteItem, Path: SafeText(it.target.Path, 4096), Message: auditText(j, r)})
 		j.mu.Lock()
 		j.done++
@@ -852,7 +861,7 @@ func (a *Agent) execute(j *delJob, req ConfirmRequest) {
 	close(stopTick)
 	<-tickDone
 
-	flush(true)
+	flush()
 	j.mu.Lock()
 	j.results = results
 	j.done = len(j.items)

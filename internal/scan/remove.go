@@ -409,6 +409,9 @@ func (r *remover) removed(dir bool, alloc, apparent uint64, lastLink bool) {
 // subdirs runs the removal of a directory's subdirectories, in parallel
 // while there are free workers and inline otherwise, and collects their
 // outcomes. The caller keeps the directory's handle open until wait returns.
+// Two names for one directory (HFS+ directory hard links) may now be removed
+// at once; the loser meets not_found and the item reports partial. Identity
+// checks hold either way.
 type subdirs struct {
 	r    *remover
 	wg   sync.WaitGroup
