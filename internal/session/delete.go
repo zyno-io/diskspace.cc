@@ -739,7 +739,17 @@ func (a *Agent) execute(j *delJob, req ConfirmRequest) {
 	for i := range results {
 		results[i] = proto.DeleteResult{I: i}
 	}
+	// Tombstones go out while the job runs (at most one DELETED per status
+	// tick), so the viewer drops finished items instead of waiting for the
+	// whole job.
 	var deleted []proto.DeletedItem
+	var flushed time.Time
+	flush := func(force bool) {
+		if len(deleted) > 0 && (force || time.Since(flushed) >= deleteStatusRate) {
+			a.appendDeleted(j, deleted)
+			deleted, flushed = nil, time.Now()
+		}
+	}
 	var freed uint64
 	var okCount, ran, trashUnavail int
 	j.mu.Lock()
@@ -823,6 +833,7 @@ func (a *Agent) execute(j *delJob, req ConfirmRequest) {
 		if d != nil {
 			deleted = append(deleted, *d)
 		}
+		flush(false)
 		a.emit(Event{Kind: EvDeleteItem, Path: SafeText(it.target.Path, 4096), Message: auditText(j, r)})
 		j.mu.Lock()
 		j.done++
@@ -841,9 +852,7 @@ func (a *Agent) execute(j *delJob, req ConfirmRequest) {
 	close(stopTick)
 	<-tickDone
 
-	if len(deleted) > 0 {
-		a.appendDeleted(j, deleted)
-	}
+	flush(true)
 	j.mu.Lock()
 	j.results = results
 	j.done = len(j.items)

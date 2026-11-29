@@ -181,8 +181,10 @@ const removeChunk = 1024
 // removeDirAt removes directory name in pfd, which must have identity want,
 // and everything in it on the same filesystem. Like os.RemoveAll (removeall_at)
 // but every open is O_NOFOLLOW and re-verified, other filesystems and mount
-// roots are skipped, and failures are collected per entry. It reports whether
-// the directory itself was removed.
+// roots are skipped, and failures are collected per entry. Subdirectories of
+// one chunk may be removed in parallel (each against this directory's fd,
+// which stays open until they are done). It reports whether the directory
+// itself was removed.
 func (r *remover) removeDirAt(pfd int, name, path string, want Identity, depth int) bool {
 	if depth > maxRemoveDepth {
 		r.fail(path, CodeFailed, errTooDeep)
@@ -194,7 +196,14 @@ func (r *remover) removeDirAt(pfd int, name, path string, want Identity, depth i
 		self   unix.Stat_t
 		buf    = make([]byte, 8<<10)
 		names  []string
+		subs   = subdirs{r: r}
 	)
+	keep := func(n string) {
+		if failed == nil {
+			failed = map[string]struct{}{}
+		}
+		failed[n] = struct{}{}
+	}
 	for {
 		if r.canceled() {
 			return false
@@ -223,21 +232,30 @@ func (r *remover) removeDirAt(pfd int, name, path string, want Identity, depth i
 			}
 			for _, n := range names {
 				if r.canceled() {
-					unix.Close(fd)
-					return false
+					break
 				}
 				if _, bad := failed[n]; bad {
 					continue
 				}
-				switch r.removeEntry(fd, n, joinPath(path, n), dev, depth) {
+				switch r.removeEntry(fd, n, joinPath(path, n), dev, depth, &subs) {
 				case entryRemoved:
 					progress = true
 				case entryKept:
-					if failed == nil {
-						failed = map[string]struct{}{}
-					}
-					failed[n] = struct{}{}
+					keep(n)
 				}
+			}
+			// Before reading on: nothing in this directory changes behind
+			// the read offset, and fd outlives every use of it.
+			for _, d := range subs.wait() {
+				if d.removed {
+					progress = true
+				} else {
+					keep(d.name)
+				}
+			}
+			if r.canceled() {
+				unix.Close(fd)
+				return false
 			}
 		}
 		unix.Close(fd)
@@ -256,8 +274,10 @@ func (r *remover) removeDirAt(pfd int, name, path string, want Identity, depth i
 	return true
 }
 
-// removeEntry removes one entry of directory dfd (on device dev).
-func (r *remover) removeEntry(dfd int, name, path string, dev uint64, depth int) entryOutcome {
+// removeEntry removes one entry of directory dfd (on device dev). A
+// subdirectory may be handed to subs (entryPending: its outcome comes from
+// subs.wait).
+func (r *remover) removeEntry(dfd int, name, path string, dev uint64, depth int, subs *subdirs) entryOutcome {
 	var st unix.Stat_t
 	if err := fstatat(dfd, name, &st); err != nil {
 		if errors.Is(err, unix.ENOENT) {
@@ -271,7 +291,12 @@ func (r *remover) removeEntry(dfd int, name, path string, dev uint64, depth int)
 			r.skip(path)
 			return entryKept
 		}
-		if r.removeDirAt(dfd, name, path, statIdentity(&st), depth+1) {
+		want := statIdentity(&st)
+		async, ok := subs.run(name, func() bool { return r.removeDirAt(dfd, name, path, want, depth+1) })
+		switch {
+		case async:
+			return entryPending
+		case ok:
 			return entryRemoved
 		}
 		return entryKept

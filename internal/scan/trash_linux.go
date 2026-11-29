@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -37,15 +38,10 @@ func isMountRoot(dfd int, name, canon string, mounts func() map[string]struct{})
 	return ok
 }
 
-// freshMounts returns a lazy reader of the current mount points.
+// freshMounts returns a lazy reader of the current mount points, safe for
+// concurrent use (a permanent removal runs subdirectories in parallel).
 func freshMounts() func() map[string]struct{} {
-	var m map[string]struct{}
-	return func() map[string]struct{} {
-		if m == nil {
-			m = parseMountpoints()
-		}
-		return m
-	}
+	return sync.OnceValue(parseMountpoints)
 }
 
 const (
