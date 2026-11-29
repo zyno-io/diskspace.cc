@@ -276,11 +276,11 @@ function Landing() {
 
         <section aria-labelledby="servers">
           <h2 id="servers">Built for headless servers</h2>
-          <p class="lede">Like ncdu, but you explore the results as a treemap in your laptop's browser.</p>
+          <p class="lede">Like ncdu, but you explore the results as a treemap in your laptop's browser. The server only runs one small binary.</p>
           <div class="facts">
             <div>
-              <h3>No GUI on the box</h3>
-              <p>The server runs one small binary. The treemap draws in the browser on your laptop.</p>
+              <h3>About 7× faster than du</h3>
+              <p>On a 10-vCPU Linux VM it walks 4.3 million files and folders in about 21 seconds from a cold cache. GNU du and ncdu take about two and a half minutes.</p>
             </div>
             <div>
               <h3>Gentle on production</h3>
