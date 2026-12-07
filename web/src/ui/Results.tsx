@@ -26,6 +26,71 @@ interface ZoomState {
 
 let pushed = 0;
 
+const MAC = /mac|iphone|ipad|ipod/i.test((navigator as Navigator & { userAgentData?: { platform?: string } }).userAgentData?.platform ?? navigator.platform ?? "");
+
+function editable(t: EventTarget | null): boolean {
+  return t instanceof HTMLInputElement || t instanceof HTMLTextAreaElement || (t instanceof HTMLElement && t.isContentEditable);
+}
+
+/** last mouse/pen position; stale after keyboard input or a zoom, until the pointer moves again */
+interface Pointer {
+  x: number;
+  y: number;
+  fresh: boolean;
+}
+
+/**
+ * What a fresh pointer is on: a list row, a map parcel (the one its tooltip names), or nothing.
+ * `blocks` is set when it's on the map: Delete then never falls back to the list's selection.
+ */
+function pointedNode(ctl: Controller, view: TreemapView, p: Pointer): { n: number; blocks: boolean } {
+  const none = { n: -1, blocks: false };
+  if (!p.fresh) return none;
+  const el = document.elementFromPoint(p.x, p.y);
+  if (!el) return none;
+  const row = el.closest<HTMLElement>(".list .row[data-node]");
+  if (row) {
+    const n = Number(row.dataset.node);
+    return { n: n >= 0 && n < ctl.store.n && !ctl.store.isRemoved(n) ? n : -1, blocks: true };
+  }
+  return el.closest(".map") ? { n: view.pointedNode(), blocks: true } : none;
+}
+
+/** Cmd+Z on macOS, Ctrl+Z elsewhere; by key position too, for layouts where that key isn't "z" */
+function isUndo(e: KeyboardEvent): boolean {
+  const z = e.key.toLowerCase() === "z" || (e.code === "KeyZ" && !/^[a-z]$/i.test(e.key));
+  return z && (MAC ? e.metaKey && !e.ctrlKey : e.ctrlKey && !e.metaKey) && !e.shiftKey && !e.altKey;
+}
+
+/**
+ * Deletion queue keys anywhere on the results page: Delete/Backspace queues
+ * the item under the pointer (map or list) or, with the pointer elsewhere and
+ * the list focused, toggles the selected row; Cmd+Z (Ctrl+Z off macOS) takes
+ * the latest item back out. True when handled.
+ */
+function queueKey(ctl: Controller, e: KeyboardEvent, pointed: () => { n: number; blocks: boolean }): boolean {
+  if (e.defaultPrevented || editable(e.target) || ctl.request.peek() || ctl.menu.peek()) return false;
+  if ((e.key === "Delete" || e.key === "Backspace") && !e.metaKey && !e.ctrlKey && !e.altKey) {
+    const { n, blocks } = pointed();
+    const sel = ctl.selected.peek();
+    const inList = e.target instanceof Element && e.target.closest(".list") !== null;
+    if (n < 0 && (blocks || !inList || sel < 0)) return false;
+    e.preventDefault();
+    const why = n >= 0 ? ctl.addToQueue(n) : ctl.toggleQueue(sel);
+    if (why) ctl.flash(why);
+    return true;
+  }
+  if (isUndo(e)) {
+    const st = ctl.store;
+    const n = ctl.undoQueue();
+    if (n < 0) return false;
+    e.preventDefault();
+    ctl.flash(`Removed ${st.names[n] || st.rootPath} from the deletion queue`);
+    return true;
+  }
+  return false;
+}
+
 export function goToLauncher(): void {
   history.go(-(pushed + 1));
 }
@@ -73,6 +138,7 @@ export function Results({ ctl, embedded }: { ctl: Controller; embedded: boolean 
     const syncSurvey = () => survey.setRunning(ctl.phase.peek() === "scanning" && !ctl.paused.peek() && ctl.ingest.backlog === 0);
     syncSurvey();
     view.reset(ctl.zoom.peek() >= 0 ? ctl.zoom.peek() : ctl.store.root);
+    const ptr: Pointer = { x: 0, y: 0, fresh: false };
     const offs = [
       ctl.onStore(() => {
         view.invalidate();
@@ -86,7 +152,17 @@ export function Results({ ctl, embedded }: { ctl: Controller; embedded: boolean 
       ctl.onReset(() => {
         view.reset(ctl.store.root);
       }),
-      effect(() => view.setRoot(ctl.zoom.value, true)),
+      effect(() => {
+        view.setRoot(ctl.zoom.value, true);
+        ptr.fresh = false;
+      }),
+      // a menu, drawer or dialog going away uncovers whatever is under a still pointer
+      effect(() => {
+        ctl.menu.value;
+        ctl.drawerOpen.value;
+        ctl.request.value;
+        ptr.fresh = false;
+      }),
       effect(() => view.setSelected(ctl.selected.value)),
       effect(() => view.setHovered(ctl.hovered.value)),
       effect(() => {
@@ -105,7 +181,22 @@ export function Results({ ctl, embedded }: { ctl: Controller; embedded: boolean 
       // a folder deleted since: its nearest surviving parent
       ctl.zoom.value = s && s.scan === st.scanId && s.dz < st.n ? st.survivor(s.dz) : st.root;
     };
+    const onPointer = (e: PointerEvent) => {
+      if (e.pointerType === "touch") return;
+      ptr.x = e.clientX;
+      ptr.y = e.clientY;
+      ptr.fresh = true;
+    };
+    const onPointerOut = (e: PointerEvent) => {
+      if (!e.relatedTarget) ptr.fresh = false; // left the window
+    };
+    // capture phase, so keys the menu and drawer stop (Escape) count too
+    const onKeyCapture = (e: KeyboardEvent) => {
+      // arrow keys, Escape, Enter...: what's under a still pointer is no longer what the user is acting on
+      if (!["Shift", "Control", "Alt", "Meta", "Delete", "Backspace"].includes(e.key) && !isUndo(e)) ptr.fresh = false;
+    };
     const onKey = (e: KeyboardEvent) => {
+      if (queueKey(ctl, e, () => pointedNode(ctl, view, ptr))) return;
       if (e.key !== "Escape" || e.target instanceof HTMLInputElement || e.defaultPrevented) return;
       if (ctl.request.peek()) return; // the dialog handles its own Escape
       if (ctl.menu.peek()) ctl.menu.value = null;
@@ -114,10 +205,16 @@ export function Results({ ctl, embedded }: { ctl: Controller; embedded: boolean 
     };
     window.addEventListener("popstate", onPop);
     window.addEventListener("keydown", onKey);
+    window.addEventListener("keydown", onKeyCapture, true);
+    window.addEventListener("pointermove", onPointer, { capture: true, passive: true });
+    document.addEventListener("pointerout", onPointerOut);
     return () => {
       offs.forEach((f) => f());
       window.removeEventListener("popstate", onPop);
       window.removeEventListener("keydown", onKey);
+      window.removeEventListener("keydown", onKeyCapture, true);
+      window.removeEventListener("pointermove", onPointer, { capture: true });
+      document.removeEventListener("pointerout", onPointerOut);
       view.destroy();
       survey.destroy();
     };

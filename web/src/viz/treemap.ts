@@ -774,6 +774,16 @@ export class TreemapView {
     this.placeTip(x, y, it >= 0);
   };
 
+  /**
+   * the parcel the tooltip names, or -1 (none, mid-zoom, or a "Smaller items" parcel). Only a
+   * pointermove sets it and every relayout clears it, so it's never a parcel that slid under a
+   * still pointer.
+   */
+  pointedNode(): number {
+    const it = this.hoverItem, L = this.cur.L;
+    return this.zoom || it < 0 || it >= L.count || L.type[it] === IT_REST ? -1 : L.node[it];
+  }
+
   private onLeave = (): void => {
     this.hoverItem = -1;
     this.hovered = -1;

@@ -129,7 +129,7 @@ export function DeleteQueue({ ctl }: { ctl: Controller }) {
         </div>
         <p class="dq-note">Nothing is deleted until you approve it on {host}.</p>
         {q.length === 0 ? (
-          <p class="dq-empty">Nothing queued. Right-click a folder or file, or select it and press Delete.</p>
+          <p class="dq-empty">Nothing queued. Right-click a folder or file, or point at it and press Delete.</p>
         ) : (
           <ul class="dq-list">
             {q.map((n) => {
