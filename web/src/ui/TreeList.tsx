@@ -334,6 +334,7 @@ export class ListView {
         if (r.node !== -1) {
           r.el.hidden = true;
           r.node = -1;
+          delete r.el.dataset.node;
           r.key = "";
         }
         continue;
@@ -345,6 +346,7 @@ export class ListView {
       if (force || r.key !== key) {
         r.key = key;
         r.node = n;
+        r.el.dataset.node = String(n);
         r.el.hidden = false;
         r.el.style.transform = `translateY(${i * ROW}px)`;
         this.fill(r, n, d, units, n === sel);
@@ -427,12 +429,6 @@ export class ListView {
     if (e.key === "ContextMenu" || (e.key === "F10" && e.shiftKey)) {
       e.preventDefault();
       this.menuForSelection();
-      return;
-    }
-    if ((e.key === "Delete" || e.key === "Backspace") && sel >= 0 && !e.metaKey && !e.ctrlKey && !e.altKey) {
-      e.preventDefault();
-      const why = this.ctl.toggleQueue(sel);
-      if (why) this.ctl.flash(why);
       return;
     }
     let i = this.indexOf(sel);

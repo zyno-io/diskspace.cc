@@ -44,7 +44,7 @@ test.describe("deletion desktop", () => {
     await expect(menu).toBeVisible();
     await shot(page, "desktop-menu-list");
     await page.getByRole("menuitem", { name: "Add to deletion queue" }).click();
-    // keyboard: select .cache, Delete toggles it into the queue
+    // keyboard: select .cache, Delete queues it (pointer still over it)
     await row(page, "\\.cache").click();
     await page.keyboard.press("Delete");
     // treemap parcel menu
@@ -93,6 +93,64 @@ test.describe("deletion desktop", () => {
     await dlg.getByRole("button", { name: "Close" }).click();
     await expect(page.locator(".dq-name")).toHaveText(["acme-agent"]);
     await shot(page, "desktop-drawer-after-partial");
+  });
+
+  test("Delete queues the hovered item, Cmd/Ctrl+Z takes the latest back out", async ({ page }) => {
+    await finishedScan(page);
+    const pill = page.getByRole("button", { name: /^Deletion queue/ });
+    // no click first: pointing is enough, in the list and on the map
+    await row(page, "backups").hover();
+    await page.keyboard.press("Delete");
+    await expect(row(page, "backups")).toHaveClass(/\bqueued\b/);
+    await row(page, "\\.cache").hover();
+    await page.keyboard.press("Backspace");
+    await expect(row(page, "\\.cache")).toHaveClass(/\bqueued\b/);
+    await expect(pill).toHaveAttribute("aria-label", /^Deletion queue: 2 items/);
+    // pressing again on a queued item keeps it queued
+    await page.keyboard.press("Delete");
+    await expect(pill).toHaveAttribute("aria-label", /^Deletion queue: 2 items/);
+    // undo is last in, first out
+    await page.keyboard.press("ControlOrMeta+z");
+    await expect(row(page, "\\.cache")).not.toHaveClass(/\bqueued\b/);
+    await expect(row(page, "backups")).toHaveClass(/\bqueued\b/);
+    await expect(page.locator(".notice")).toHaveText("Removed .cache from the deletion queue");
+    await page.keyboard.press("ControlOrMeta+z");
+    await expect(row(page, "backups")).not.toHaveClass(/\bqueued\b/);
+    await expect(pill).toHaveCount(0);
+    // map: hover a parcel, Delete queues it
+    const map = page.locator(".tm-overlay");
+    const box = (await map.boundingBox())!;
+    await page.mouse.move(box.x + box.width * 0.8, box.y + box.height * 0.85);
+    const tip = page.locator(".tm-tip.on .tm-tip-name");
+    await expect(tip).toBeVisible();
+    const parcel = (await tip.textContent())!;
+    await page.keyboard.press("Delete");
+    await expect(pill).toHaveAttribute("aria-label", /^Deletion queue: 1 item\b/);
+    await pill.click();
+    await expect(page.locator(".dq-name")).toHaveText([parcel]);
+    await page.keyboard.press("Escape");
+    await page.keyboard.press("ControlOrMeta+z");
+    await expect(pill).toHaveCount(0);
+    // zooming under a still pointer: the row now under it isn't the target until the pointer moves;
+    // the focused list's selection (the folder zoomed into) is
+    await row(page, "backups").dblclick();
+    await expect(page.locator(".list")).toHaveAttribute("aria-label", "Contents of backups");
+    await page.keyboard.press("Delete");
+    await pill.click();
+    await expect(page.locator(".dq-name")).toHaveText(["backups"]);
+    await page.keyboard.press("Escape");
+    await page.keyboard.press("ControlOrMeta+z");
+    await expect(pill).toHaveCount(0);
+    await page.keyboard.press("Escape");
+    await expect(page.locator(".list")).not.toHaveAttribute("aria-label", "Contents of backups");
+    // arrow keys move the selection away from a resting pointer: Delete then acts on the selection
+    await row(page, "backups").click();
+    await page.keyboard.press("ArrowDown");
+    const selected = page.locator(".row.sel");
+    await expect(selected).not.toHaveClass(/\bqueued\b/);
+    await page.keyboard.press("Delete");
+    await expect(selected).toHaveClass(/\bqueued\b/);
+    await expect(row(page, "backups")).not.toHaveClass(/\bqueued\b/);
   });
 
   test("declined on the host", async ({ page }) => {

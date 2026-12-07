@@ -774,6 +774,14 @@ export class TreemapView {
     this.placeTip(x, y, it >= 0);
   };
 
+  /** the drawn item at a client point, or -1 (mid-zoom, nothing there, or a "Smaller items" parcel) */
+  nodeAt(cx: number, cy: number): number {
+    if (this.zoom) return -1;
+    const r = this.overlay.getBoundingClientRect();
+    const it = this.cur.L.hit(cx - r.left, cy - r.top);
+    return it < 0 || this.cur.L.type[it] === IT_REST ? -1 : this.cur.L.node[it];
+  }
+
   private onLeave = (): void => {
     this.hoverItem = -1;
     this.hovered = -1;

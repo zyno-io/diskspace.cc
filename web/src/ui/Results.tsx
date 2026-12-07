@@ -26,6 +26,61 @@ interface ZoomState {
 
 let pushed = 0;
 
+const MAC = /mac|iphone|ipad|ipod/i.test((navigator as Navigator & { userAgentData?: { platform?: string } }).userAgentData?.platform ?? navigator.platform ?? "");
+
+function editable(t: EventTarget | null): boolean {
+  return t instanceof HTMLInputElement || t instanceof HTMLTextAreaElement || (t instanceof HTMLElement && t.isContentEditable);
+}
+
+/** last mouse/pen position; stale after keyboard input or a zoom, until the pointer moves again */
+interface Pointer {
+  x: number;
+  y: number;
+  fresh: boolean;
+}
+
+/** the list row or map parcel under a fresh pointer, or -1 */
+function pointedNode(ctl: Controller, view: TreemapView, p: Pointer): number {
+  if (!p.fresh) return -1;
+  const el = document.elementFromPoint(p.x, p.y);
+  if (!el) return -1;
+  const row = el.closest<HTMLElement>(".list .row[data-node]");
+  if (row) {
+    const n = Number(row.dataset.node);
+    return n >= 0 && n < ctl.store.n && !ctl.store.isRemoved(n) ? n : -1;
+  }
+  return el.closest(".map") ? view.nodeAt(p.x, p.y) : -1;
+}
+
+/**
+ * Deletion queue keys anywhere on the results page: Delete/Backspace queues
+ * the item under the pointer (map or list) or, with nothing pointed at and the
+ * list focused, toggles the selected row; Cmd+Z (Ctrl+Z off macOS) takes the
+ * latest item back out. True when handled.
+ */
+function queueKey(ctl: Controller, e: KeyboardEvent, pointed: () => number): boolean {
+  if (e.defaultPrevented || editable(e.target) || ctl.request.peek() || ctl.menu.peek()) return false;
+  if ((e.key === "Delete" || e.key === "Backspace") && !e.metaKey && !e.ctrlKey && !e.altKey) {
+    const n = pointed();
+    const sel = ctl.selected.peek();
+    const inList = e.target instanceof Element && e.target.closest(".list") !== null;
+    if (n < 0 && !(inList && sel >= 0)) return false;
+    e.preventDefault();
+    const why = n >= 0 ? ctl.addToQueue(n) : ctl.toggleQueue(sel);
+    if (why) ctl.flash(why);
+    return true;
+  }
+  if (e.key.toLowerCase() === "z" && (MAC ? e.metaKey && !e.ctrlKey : e.ctrlKey && !e.metaKey) && !e.shiftKey && !e.altKey) {
+    const st = ctl.store;
+    const n = ctl.undoQueue();
+    if (n < 0) return false;
+    e.preventDefault();
+    ctl.flash(`Removed ${st.names[n] || st.rootPath} from the deletion queue`);
+    return true;
+  }
+  return false;
+}
+
 export function goToLauncher(): void {
   history.go(-(pushed + 1));
 }
@@ -73,6 +128,7 @@ export function Results({ ctl, embedded }: { ctl: Controller; embedded: boolean 
     const syncSurvey = () => survey.setRunning(ctl.phase.peek() === "scanning" && !ctl.paused.peek() && ctl.ingest.backlog === 0);
     syncSurvey();
     view.reset(ctl.zoom.peek() >= 0 ? ctl.zoom.peek() : ctl.store.root);
+    const ptr: Pointer = { x: 0, y: 0, fresh: false };
     const offs = [
       ctl.onStore(() => {
         view.invalidate();
@@ -86,7 +142,10 @@ export function Results({ ctl, embedded }: { ctl: Controller; embedded: boolean 
       ctl.onReset(() => {
         view.reset(ctl.store.root);
       }),
-      effect(() => view.setRoot(ctl.zoom.value, true)),
+      effect(() => {
+        view.setRoot(ctl.zoom.value, true);
+        ptr.fresh = false;
+      }),
       effect(() => view.setSelected(ctl.selected.value)),
       effect(() => view.setHovered(ctl.hovered.value)),
       effect(() => {
@@ -105,7 +164,19 @@ export function Results({ ctl, embedded }: { ctl: Controller; embedded: boolean 
       // a folder deleted since: its nearest surviving parent
       ctl.zoom.value = s && s.scan === st.scanId && s.dz < st.n ? st.survivor(s.dz) : st.root;
     };
+    const onPointer = (e: PointerEvent) => {
+      if (e.pointerType === "touch") return;
+      ptr.x = e.clientX;
+      ptr.y = e.clientY;
+      ptr.fresh = true;
+    };
+    const onPointerOut = (e: PointerEvent) => {
+      if (!e.relatedTarget) ptr.fresh = false; // left the window
+    };
     const onKey = (e: KeyboardEvent) => {
+      if (queueKey(ctl, e, () => pointedNode(ctl, view, ptr))) return;
+      // arrow keys, Escape, Enter...: what's under a still pointer is no longer what the user is acting on
+      if (!["Shift", "Control", "Alt", "Meta", "Delete", "Backspace"].includes(e.key)) ptr.fresh = false;
       if (e.key !== "Escape" || e.target instanceof HTMLInputElement || e.defaultPrevented) return;
       if (ctl.request.peek()) return; // the dialog handles its own Escape
       if (ctl.menu.peek()) ctl.menu.value = null;
@@ -114,10 +185,14 @@ export function Results({ ctl, embedded }: { ctl: Controller; embedded: boolean 
     };
     window.addEventListener("popstate", onPop);
     window.addEventListener("keydown", onKey);
+    window.addEventListener("pointermove", onPointer, { capture: true, passive: true });
+    document.addEventListener("pointerout", onPointerOut);
     return () => {
       offs.forEach((f) => f());
       window.removeEventListener("popstate", onPop);
       window.removeEventListener("keydown", onKey);
+      window.removeEventListener("pointermove", onPointer, { capture: true });
+      document.removeEventListener("pointerout", onPointerOut);
       view.destroy();
       survey.destroy();
     };

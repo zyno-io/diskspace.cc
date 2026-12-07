@@ -278,10 +278,11 @@ export class Controller {
     if (!st.applyDirFiles(df)) return;
     batch(() => {
       if (queued.length) {
-        const gone = new Set(queued);
-        const next = this.queue.peek().filter((q) => !gone.has(q));
-        for (const k of keys) {
-          const n = k ? resolveKey(st, k) : -1;
+        // in place, so the queue keeps the order Cmd/Ctrl+Z undoes in
+        const moved = new Map(queued.map((q, i) => [q, keys[i]]));
+        const next: number[] = [];
+        for (const q of this.queue.peek()) {
+          const n = moved.has(q) ? (moved.get(q) ? resolveKey(st, moved.get(q)!) : -1) : q;
           if (n >= 0 && !next.includes(n)) next.push(n);
         }
         this.queue.value = next;
@@ -345,6 +346,15 @@ export class Controller {
     this.queue.value = q.filter((x) => x !== n);
     this.saveQueue();
     this.closeDrawerIfEmpty();
+  }
+
+  /** undo the latest add (Cmd/Ctrl+Z): drops the last queued node and returns it, or -1 when empty */
+  undoQueue(): number {
+    const q = this.queue.peek();
+    if (q.length === 0) return -1;
+    const n = q[q.length - 1];
+    this.removeFromQueue(n);
+    return n;
   }
 
   clearQueue(): void {
