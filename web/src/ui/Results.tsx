@@ -39,38 +39,48 @@ interface Pointer {
   fresh: boolean;
 }
 
-/** the list row or map parcel under a fresh pointer, or -1 */
-function pointedNode(ctl: Controller, view: TreemapView, p: Pointer): number {
-  if (!p.fresh) return -1;
+/**
+ * What a fresh pointer is on: a list row, a map parcel (the one its tooltip names), or nothing.
+ * `blocks` is set when it's on the map: Delete then never falls back to the list's selection.
+ */
+function pointedNode(ctl: Controller, view: TreemapView, p: Pointer): { n: number; blocks: boolean } {
+  const none = { n: -1, blocks: false };
+  if (!p.fresh) return none;
   const el = document.elementFromPoint(p.x, p.y);
-  if (!el) return -1;
+  if (!el) return none;
   const row = el.closest<HTMLElement>(".list .row[data-node]");
   if (row) {
     const n = Number(row.dataset.node);
-    return n >= 0 && n < ctl.store.n && !ctl.store.isRemoved(n) ? n : -1;
+    return { n: n >= 0 && n < ctl.store.n && !ctl.store.isRemoved(n) ? n : -1, blocks: true };
   }
-  return el.closest(".map") ? view.nodeAt(p.x, p.y) : -1;
+  return el.closest(".map") ? { n: view.pointedNode(), blocks: true } : none;
+}
+
+/** Cmd+Z on macOS, Ctrl+Z elsewhere; by key position too, for layouts where that key isn't "z" */
+function isUndo(e: KeyboardEvent): boolean {
+  const z = e.key.toLowerCase() === "z" || (e.code === "KeyZ" && !/^[a-z]$/i.test(e.key));
+  return z && (MAC ? e.metaKey && !e.ctrlKey : e.ctrlKey && !e.metaKey) && !e.shiftKey && !e.altKey;
 }
 
 /**
  * Deletion queue keys anywhere on the results page: Delete/Backspace queues
- * the item under the pointer (map or list) or, with nothing pointed at and the
- * list focused, toggles the selected row; Cmd+Z (Ctrl+Z off macOS) takes the
- * latest item back out. True when handled.
+ * the item under the pointer (map or list) or, with the pointer elsewhere and
+ * the list focused, toggles the selected row; Cmd+Z (Ctrl+Z off macOS) takes
+ * the latest item back out. True when handled.
  */
-function queueKey(ctl: Controller, e: KeyboardEvent, pointed: () => number): boolean {
+function queueKey(ctl: Controller, e: KeyboardEvent, pointed: () => { n: number; blocks: boolean }): boolean {
   if (e.defaultPrevented || editable(e.target) || ctl.request.peek() || ctl.menu.peek()) return false;
   if ((e.key === "Delete" || e.key === "Backspace") && !e.metaKey && !e.ctrlKey && !e.altKey) {
-    const n = pointed();
+    const { n, blocks } = pointed();
     const sel = ctl.selected.peek();
     const inList = e.target instanceof Element && e.target.closest(".list") !== null;
-    if (n < 0 && !(inList && sel >= 0)) return false;
+    if (n < 0 && (blocks || !inList || sel < 0)) return false;
     e.preventDefault();
     const why = n >= 0 ? ctl.addToQueue(n) : ctl.toggleQueue(sel);
     if (why) ctl.flash(why);
     return true;
   }
-  if (e.key.toLowerCase() === "z" && (MAC ? e.metaKey && !e.ctrlKey : e.ctrlKey && !e.metaKey) && !e.shiftKey && !e.altKey) {
+  if (isUndo(e)) {
     const st = ctl.store;
     const n = ctl.undoQueue();
     if (n < 0) return false;
@@ -146,6 +156,13 @@ export function Results({ ctl, embedded }: { ctl: Controller; embedded: boolean 
         view.setRoot(ctl.zoom.value, true);
         ptr.fresh = false;
       }),
+      // a menu, drawer or dialog going away uncovers whatever is under a still pointer
+      effect(() => {
+        ctl.menu.value;
+        ctl.drawerOpen.value;
+        ctl.request.value;
+        ptr.fresh = false;
+      }),
       effect(() => view.setSelected(ctl.selected.value)),
       effect(() => view.setHovered(ctl.hovered.value)),
       effect(() => {
@@ -173,10 +190,13 @@ export function Results({ ctl, embedded }: { ctl: Controller; embedded: boolean 
     const onPointerOut = (e: PointerEvent) => {
       if (!e.relatedTarget) ptr.fresh = false; // left the window
     };
+    // capture phase, so keys the menu and drawer stop (Escape) count too
+    const onKeyCapture = (e: KeyboardEvent) => {
+      // arrow keys, Escape, Enter...: what's under a still pointer is no longer what the user is acting on
+      if (!["Shift", "Control", "Alt", "Meta", "Delete", "Backspace"].includes(e.key) && !isUndo(e)) ptr.fresh = false;
+    };
     const onKey = (e: KeyboardEvent) => {
       if (queueKey(ctl, e, () => pointedNode(ctl, view, ptr))) return;
-      // arrow keys, Escape, Enter...: what's under a still pointer is no longer what the user is acting on
-      if (!["Shift", "Control", "Alt", "Meta", "Delete", "Backspace"].includes(e.key)) ptr.fresh = false;
       if (e.key !== "Escape" || e.target instanceof HTMLInputElement || e.defaultPrevented) return;
       if (ctl.request.peek()) return; // the dialog handles its own Escape
       if (ctl.menu.peek()) ctl.menu.value = null;
@@ -185,12 +205,14 @@ export function Results({ ctl, embedded }: { ctl: Controller; embedded: boolean 
     };
     window.addEventListener("popstate", onPop);
     window.addEventListener("keydown", onKey);
+    window.addEventListener("keydown", onKeyCapture, true);
     window.addEventListener("pointermove", onPointer, { capture: true, passive: true });
     document.addEventListener("pointerout", onPointerOut);
     return () => {
       offs.forEach((f) => f());
       window.removeEventListener("popstate", onPop);
       window.removeEventListener("keydown", onKey);
+      window.removeEventListener("keydown", onKeyCapture, true);
       window.removeEventListener("pointermove", onPointer, { capture: true });
       document.removeEventListener("pointerout", onPointerOut);
       view.destroy();

@@ -75,6 +75,8 @@ export class Controller {
   /** queued nodes in the order they were added */
   readonly queue = signal<number[]>([]);
   readonly queueSet = computed(() => new Set(this.queue.value));
+  /** queued items a folder replaced when it was queued, keyed by that folder (for undo) */
+  private absorbed = new Map<number, number[]>();
   readonly drawerOpen = signal(false);
   readonly menu = signal<MenuState | null>(null);
   readonly request = signal<DeleteRequestView | null>(null);
@@ -332,8 +334,10 @@ export class Controller {
     if (why) return why;
     if (this.isQueued(n)) return null;
     const st = this.store;
-    // a queued folder covers everything below it
-    const next = this.queue.peek().filter((q) => !st.isAncestor(n, q));
+    // a queued folder covers everything below it (undo puts those back)
+    const q = this.queue.peek();
+    const next = q.filter((x) => !st.isAncestor(n, x));
+    if (next.length < q.length) this.absorbed.set(n, q.filter((x) => st.isAncestor(n, x)));
     next.push(n);
     this.queue.value = next;
     this.saveQueue();
@@ -348,16 +352,24 @@ export class Controller {
     this.closeDrawerIfEmpty();
   }
 
-  /** undo the latest add (Cmd/Ctrl+Z): drops the last queued node and returns it, or -1 when empty */
+  /** undo the latest add (Cmd/Ctrl+Z): drops the last queued node, puts back what it absorbed, and returns it (-1 when empty) */
   undoQueue(): number {
     const q = this.queue.peek();
     if (q.length === 0) return -1;
     const n = q[q.length - 1];
-    this.removeFromQueue(n);
+    const back = this.absorbed.get(n) ?? [];
+    this.absorbed.delete(n);
+    batch(() => {
+      this.queue.value = q.slice(0, -1);
+      for (const x of back) this.addToQueue(x); // skips any that can't be queued any more
+      this.saveQueue();
+      this.closeDrawerIfEmpty();
+    });
     return n;
   }
 
   clearQueue(): void {
+    this.absorbed.clear();
     this.queue.value = [];
     this.saveQueue();
     this.closeDrawerIfEmpty();
@@ -581,6 +593,7 @@ export class Controller {
     this.pendingKeys = [...new Set([...keep, ...this.loadQueue(m.scanId)])];
     batch(() => {
       this.queue.value = [];
+      this.absorbed.clear();
       this.menu.value = null;
       this.scan.value = m;
       this.progress.value = null;

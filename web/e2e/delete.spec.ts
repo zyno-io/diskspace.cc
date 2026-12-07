@@ -143,6 +143,27 @@ test.describe("deletion desktop", () => {
     await expect(pill).toHaveCount(0);
     await page.keyboard.press("Escape");
     await expect(page.locator(".list")).not.toHaveAttribute("aria-label", "Contents of backups");
+    // a folder replaces queued items inside it; undoing the folder puts them back
+    await row(page, "\\.cache").dblclick();
+    await expect(page.locator(".list")).toHaveAttribute("aria-label", "Contents of .cache");
+    const child = page.locator(".list .row.dir:not([hidden])").first();
+    const childName = (await child.locator(".label").textContent())!;
+    await child.hover();
+    await page.keyboard.press("Delete");
+    await expect(pill).toHaveAttribute("aria-label", /^Deletion queue: 1 item\b/);
+    await page.keyboard.press("Escape");
+    await expect(page.locator(".list")).not.toHaveAttribute("aria-label", "Contents of .cache");
+    await row(page, "\\.cache").hover();
+    await page.keyboard.press("Delete");
+    await pill.click();
+    await expect(page.locator(".dq-name")).toHaveText([".cache"]);
+    await page.keyboard.press("Escape");
+    await page.keyboard.press("ControlOrMeta+z");
+    await pill.click();
+    await expect(page.locator(".dq-name")).toHaveText([childName]);
+    await page.keyboard.press("Escape");
+    await page.keyboard.press("ControlOrMeta+z");
+    await expect(pill).toHaveCount(0);
     // arrow keys move the selection away from a resting pointer: Delete then acts on the selection
     await row(page, "backups").click();
     await page.keyboard.press("ArrowDown");
