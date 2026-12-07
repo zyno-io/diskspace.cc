@@ -363,6 +363,35 @@ describe("controller deletion queue", () => {
     expect(other.ctl.queue.value).toEqual([]);
   });
 
+  it("undo takes back the latest add and puts back what a folder replaced", () => {
+    const { ctl, n, file } = setup();
+    expect(ctl.undoQueue()).toBe(-1);
+    ctl.addToQueue(n.web);
+    ctl.addToQueue(file);
+    ctl.addToQueue(n.projects);
+    expect(ctl.queue.value).toEqual([n.projects]);
+    expect(ctl.undoQueue()).toBe(n.projects);
+    expect(ctl.queue.value).toEqual([n.web, file]);
+    expect(ctl.undoQueue()).toBe(file);
+    expect(ctl.undoQueue()).toBe(n.web);
+    expect(ctl.queue.value).toEqual([]);
+    expect(mem.getItem("diskspace:dq:sid1:1")).toBeNull();
+  });
+
+  it("after a replay, items restored from before it come before ones queued during it", () => {
+    const { s, ctl, n } = setup();
+    ctl.addToQueue(n.web);
+    s.ev.scanStarted(started());
+    s.ev.nodes({ scanId: 1, records: tree(), wireBytes: 0 });
+    const st = ctl.store;
+    const big = st.findFile(st.nodeOfWire(5), "big.mov");
+    expect(ctl.addToQueue(big)).toBeNull(); // queued while the replay is still running
+    s.ev.scanDone(DONE());
+    s.ev.replayDone();
+    expect(ctl.queue.value.map((q) => st.names[q])).toEqual(["web", "big.mov"]);
+    expect(st.names[ctl.undoQueue()]).toBe("big.mov");
+  });
+
   it("drops persisted entries that no longer resolve or are now disallowed", () => {
     mem.setItem("diskspace:dq:sid1:1", JSON.stringify(["d:999", "d:2", "f:5:gone.txt", "d:5", "f:5:big.mov", 7]));
     const { ctl, n } = setup();
@@ -424,6 +453,11 @@ describe("controller deletion queue", () => {
     const now = st.findFile(n.app, "big.mov");
     expect(now).not.toBe(file);
     expect(ctl.queue.value).toEqual([now]);
+    // in place, ahead of what was queued after it
+    ctl.addToQueue(n.web);
+    await ctl.showAllFiles(n.app);
+    expect(ctl.queue.value).toEqual([st.findFile(n.app, "big.mov"), n.web]);
+    ctl.removeFromQueue(n.web);
     ctl.applyQueue("trash");
     expect(s.reqs[0].items).toEqual([{ parent: 5, name: "big.mov" }]);
   });

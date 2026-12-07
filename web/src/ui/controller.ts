@@ -568,16 +568,29 @@ export class Controller {
     this.pendingKeys = [];
     const st = this.store;
     const info = this.info.peek();
-    const q = [...this.queue.peek()];
-    const set = new Set(q);
+    // restored items were queued before anything added during the replay: they go first, so
+    // Cmd/Ctrl+Z still takes back the newest
+    const q: number[] = [];
+    const set = new Set<number>();
     for (const k of keys) {
       const n = resolveKey(st, k);
       if (n < 0 || set.has(n) || nodeReason(st, n, info)) continue;
       q.push(n);
       set.add(n);
     }
-    // keep only the outermost of nested entries
-    this.queue.value = q.filter((n) => queuedAncestor(st, n, set) < 0);
+    for (const n of this.queue.peek()) {
+      if (set.has(n)) continue;
+      q.push(n);
+      set.add(n);
+    }
+    // keep only the outermost of nested entries; undoing the outer one puts the inner ones back
+    const next: number[] = [];
+    for (const n of q) {
+      const a = queuedAncestor(st, n, set);
+      if (a < 0) next.push(n);
+      else this.absorbed.set(a, [...(this.absorbed.get(a) ?? []), n]);
+    }
+    this.queue.value = next;
     this.saveQueue();
   }
 
